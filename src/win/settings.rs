@@ -1,5 +1,7 @@
-//! Plain modal Settings dialog: Quality, Cache (Storage/RAM),
-//! Cache limit, Theme (Light/Dark/Device), Clear cache, Close.
+//! Plain modal Settings dialog: Quality, Cache limit (the cache
+//! is always Storage), Theme (Light/Dark/Device), Discord Rich
+//! Presence toggle, Clear cache, Close. Shuffle/Repeat live on
+//! the main window transport row, not here.
 //! All settings live here, not
 //! on the main window (Ariq's request).
 //!
@@ -11,7 +13,7 @@
 //! disabled while the dialog runs its own message loop (modal), so
 //! main-window messages (timer, player ended, UI updates) still flow.
 
-use crate::cache::{CacheLimit, CacheMode, Settings};
+use crate::cache::{CacheLimit, Settings};
 use crate::quality::Quality;
 use crate::theme::Theme;
 use super::theme;
@@ -28,12 +30,16 @@ pub const WM_CLEAR_CACHE: u32 = WM_APP + 41; // to main, wparam = dialog hwnd
 const WM_CLEAR_RESULT: u32 = WM_APP + 42; // to dialog, Box<String>
 
 const ID_QUALITY: i32 = 201;
-const ID_CACHE_MODE: i32 = 202;
 const ID_CACHE_LIMIT: i32 = 203;
 const ID_CLEAR: i32 = 204;
 const ID_CLOSE: i32 = 205;
 const ID_RESULT: i32 = 206;
 const ID_THEME: i32 = 207;
+const ID_DISCORD: i32 = 208;
+const BS_AUTOCHECKBOX: u32 = 0x0003;
+const BM_GETCHECK: u32 = 0x00F0;
+const BM_SETCHECK: u32 = 0x00F1;
+const BST_CHECKED: usize = 1;
 const CBS_DROPDOWNLIST: u32 = 0x0003;
 const CB_ADDSTRING: u32 = 0x0143;
 const CB_SETCURSEL: u32 = 0x014E;
@@ -136,6 +142,27 @@ unsafe extern "system" fn dlg_wndproc(
                 ID_CLOSE => {
                     let _ = DestroyWindow(hwnd);
                 }
+                ID_DISCORD => {
+                    let checked = send_msg(
+                        GetDlgItem(Some(hwnd), ID_DISCORD).unwrap_or_default(),
+                        BM_GETCHECK,
+                        WPARAM(0),
+                        LPARAM(0),
+                    )
+                    .0 == BST_CHECKED as isize;
+                    let mut changed: Option<(HWND, Settings)> = None;
+                    DLG.with(|d| {
+                        if let Ok(mut guard) = d.try_borrow_mut() {
+                            if let Some(state) = guard.as_mut() {
+                                state.settings.discord_rpc = checked;
+                                changed = Some((state.parent, state.settings));
+                            }
+                        }
+                    });
+                    if let Some((parent, settings)) = changed {
+                        post_settings(parent, settings);
+                    }
+                }
                 ID_CLEAR => {
                     DLG.with(|d| {
                         if let Ok(guard) = d.try_borrow() {
@@ -152,7 +179,7 @@ unsafe extern "system" fn dlg_wndproc(
                         }
                     });
                 }
-                ID_QUALITY | ID_CACHE_MODE | ID_CACHE_LIMIT | ID_THEME
+                ID_QUALITY | ID_CACHE_LIMIT | ID_THEME
                     if code == CBN_SELCHANGE =>
                 {
                     let sel = send_msg(
@@ -174,10 +201,6 @@ unsafe extern "system" fn dlg_wndproc(
                                         ID_QUALITY => {
                                             state.settings.quality =
                                                 Quality::from_index(sel as usize)
-                                        }
-                                        ID_CACHE_MODE => {
-                                            state.settings.cache_mode =
-                                                CacheMode::from_index(sel as usize)
                                         }
                                         ID_THEME => {
                                             state.settings.theme =
@@ -269,7 +292,7 @@ pub fn open_settings_dialog(parent: HWND, settings: Settings) {
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             360,
-            340,
+            332,
             Some(parent),
             None,
             Some(hinstance.into()),
@@ -279,52 +302,57 @@ pub fn open_settings_dialog(parent: HWND, settings: Settings) {
 
         make_control(hwnd, w!("STATIC"), "Quality:", WINDOW_STYLE::default(), 16, 20, 110, 20, 210);
         combo(hwnd, 136, 16, ID_QUALITY, &["Low", "Medium", "High"], settings.quality.index());
-        make_control(hwnd, w!("STATIC"), "Cache:", WINDOW_STYLE::default(), 16, 56, 110, 20, 211);
+        make_control(hwnd, w!("STATIC"), "Cache limit:", WINDOW_STYLE::default(), 16, 56, 110, 20, 212);
         combo(
             hwnd,
             136,
             52,
-            ID_CACHE_MODE,
-            &["Storage", "RAM"],
-            settings.cache_mode.index(),
-        );
-        make_control(hwnd, w!("STATIC"), "Cache limit:", WINDOW_STYLE::default(), 16, 92, 110, 20, 212);
-        combo(
-            hwnd,
-            136,
-            88,
             ID_CACHE_LIMIT,
             &["500 MB", "1 GB", "2 GB", "5 GB"],
             settings.cache_limit.index(),
         );
-        make_control(hwnd, w!("STATIC"), "Theme:", WINDOW_STYLE::default(), 16, 128, 110, 20, 213);
+        make_control(hwnd, w!("STATIC"), "Theme:", WINDOW_STYLE::default(), 16, 92, 110, 20, 213);
         combo(
             hwnd,
             136,
-            124,
+            88,
             ID_THEME,
             &["Light", "Dark", "Device"],
             settings.theme.index(),
         );
+        let discord_check = make_control(
+            hwnd,
+            w!("BUTTON"),
+            "Discord Rich Presence",
+            WINDOW_STYLE(BS_AUTOCHECKBOX),
+            16,
+            126,
+            220,
+            22,
+            ID_DISCORD,
+        );
+        if settings.discord_rpc {
+            let _ = send_msg(discord_check, BM_SETCHECK, WPARAM(BST_CHECKED), LPARAM(0));
+        }
         make_control(
             hwnd,
             w!("BUTTON"),
             "Clear cache",
             WINDOW_STYLE(BS_PUSHBUTTON as u32),
             16,
-            168,
+            160,
             150,
             28,
             ID_CLEAR,
         );
-        let result_label = make_control(hwnd, w!("STATIC"), "", WINDOW_STYLE::default(), 16, 204, 320, 40, ID_RESULT);
+        let result_label = make_control(hwnd, w!("STATIC"), "", WINDOW_STYLE::default(), 16, 196, 320, 40, ID_RESULT);
         make_control(
             hwnd,
             w!("BUTTON"),
             "Close",
             WINDOW_STYLE(BS_PUSHBUTTON as u32),
             236,
-            252,
+            244,
             100,
             28,
             ID_CLOSE,

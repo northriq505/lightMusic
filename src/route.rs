@@ -10,6 +10,17 @@
 //! (proven in earlier builds), and an MF error on either source
 //! retries once through the path not yet tried for that song.
 
+/// URL passed to IMFMediaEngineEx::SetSourceFromByteStream for
+/// RAM-cache playback. Per MF source-resolver semantics the URL
+/// names the byte stream and its extension selects the byte-stream
+/// handler; the bytes still come from the stream. It must NOT be
+/// empty: an empty BSTR reaches MF as a null pointer and live
+/// playback failed synchronously with E_POINTER (0x80004003,
+/// 2026-12-23). The earlier 0x80070002 failures are attributed to
+/// the stream being released before MF's async load read it,
+/// which the Player now prevents by holding the stream alive.
+pub const BYTE_STREAM_URL: &str = "lightmusic.m4a";
+
 /// How a song can be fetched for playback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlayPath {
@@ -81,6 +92,13 @@ impl Attempts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn byte_stream_url_is_nonempty_m4a_hint() {
+        // Regression: empty URL -> E_POINTER (0x80004003) live.
+        assert!(!BYTE_STREAM_URL.is_empty());
+        assert!(BYTE_STREAM_URL.ends_with(".m4a"));
+    }
 
     #[test]
     fn direct_failure_falls_back_to_ytdlp_once() {

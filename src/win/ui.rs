@@ -11,6 +11,7 @@ use super::settings::{
     open_settings_dialog, post_clear_result, WM_CLEAR_CACHE, WM_SETTINGS_CHANGED,
 };
 use super::player::{Player, WM_PLAYER_ENDED, WM_PLAYER_ERROR};
+use super::discord::DiscordRpc;
 use super::dpapi;
 use super::smtc::{Smtc, WM_SMTC_BUTTON};
 use super::theme;
@@ -41,7 +42,8 @@ use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 
 const TBM_GETPOS: u32 = 1024;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetCapture, ReleaseCapture, SetCapture, SetFocus, VK_RETURN,
+    GetCapture, GetFocus, ReleaseCapture, SetCapture, SetFocus, VK_LEFT, VK_RETURN, VK_RIGHT,
+    VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -65,6 +67,8 @@ const ID_ART: i32 = 117;
 const ID_TITLE: i32 = 118;
 const ID_ARTIST: i32 = 119;
 const ID_SETTING_BTN: i32 = 120;
+const ID_SHUFFLE_BTN: i32 = 121;
+const ID_REPEAT_BTN: i32 = 122;
 
 fn config_path() -> Option<std::path::PathBuf> {
     Some(super::data_dir()?.join("config.txt"))
@@ -375,6 +379,8 @@ struct App {
     title_label: HWND,
     artist_label: HWND,
     play_btn: HWND,
+    shuffle_btn: HWND,
+    repeat_btn: HWND,
     seek: HWND,
     time_label: HWND,
     volume: HWND,
@@ -428,6 +434,9 @@ struct App {
     prefetch_scheduled_gen: u64,
     /// Windows media panel (SMTC); None if registration failed.
     smtc: Option<Smtc>,
+    /// Discord Rich Presence worker (own thread; silent no-op
+    /// when Discord is not running or the toggle is off).
+    discord: DiscordRpc,
     /// Last media-key/SMTC action family + when, for dedupe: one
     /// physical press can arrive as both SMTC and WM_APPCOMMAND.
     last_media_action: Option<(u8, std::time::Instant)>,
@@ -523,6 +532,121 @@ impl App {
         }
     }
 
+    /// Post the current song to Discord Rich Presence. Position
+    /// override for seek/start, where the player's own position
+    /// still lags the target.
+    fn discord_presence(&self, playing: bool, position: Option<f64>) {
+        let Some(song) = self.current_song() else {
+            self.discord.update(None);
+            return;
+        };
+        let (pos, dur) = match &self.player {
+            Some(p) => {
+                let d = p.duration();
+                (
+                    position.unwrap_or_else(|| p.position()),
+                    if d > 0.0 {
+                        d
+                    } else {
+                        crate::discord::parse_duration_secs(&song.duration)
+                    },
+                )
+            }
+            None => (0.0, crate::discord::parse_duration_secs(&song.duration)),
+        };
+        self.discord.update(Some(crate::discord::Presence {
+            title: song.title,
+            artist: song.artist,
+            video_id: song.video_id,
+            thumbnail_url: song.thumbnail_url,
+            position_secs: pos,
+            duration_secs: dur,
+            playing,
+            taken_at_epoch: net::epoch_secs(),
+        }));
+    }
+
+    fn discord_clear(&self) {
+        self.discord.update(None);
+    }
+
+    fn rand_u64(&self) -> u64 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        nanos ^ (self.play_gen.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+    }
+
+    /// Next button / media key / Right arrow.
+    fn play_next_manual(&mut self) {
+        if self.queue.is_empty() {
+            return;
+        }
+        match crate::queue::manual_next(
+            self.queue.len(),
+            self.queue_index,
+            self.settings.shuffle,
+            self.settings.repeat,
+            self.rand_u64(),
+        ) {
+            Some(idx) => self.play_queue_index(idx),
+            None => self.play_queue_index(self.queue.len()),
+        }
+    }
+
+    /// Song ended by itself: shuffle/repeat decide what follows.
+    fn play_next_auto(&mut self) {
+        if self.queue.is_empty() {
+            return;
+        }
+        match crate::queue::auto_next(
+            self.queue.len(),
+            self.queue_index,
+            self.settings.shuffle,
+            self.settings.repeat,
+            self.rand_u64(),
+        ) {
+            Some(idx) => self.play_queue_index(idx),
+            None => self.play_queue_index(self.queue.len()),
+        }
+    }
+
+    fn refresh_transport_labels(&self) {
+        unsafe {
+            set_text(
+                self.shuffle_btn,
+                if self.settings.shuffle {
+                    "Shuffle: On"
+                } else {
+                    "Shuffle: Off"
+                },
+            );
+            set_text(
+                self.repeat_btn,
+                &format!("Repeat: {}", self.settings.repeat.label()),
+            );
+        }
+    }
+
+    fn toggle_shuffle(&mut self) {
+        self.settings.shuffle = !self.settings.shuffle;
+        save_settings(self.settings);
+        self.refresh_transport_labels();
+        self.status(if self.settings.shuffle {
+            "Shuffle on."
+        } else {
+            "Shuffle off."
+        });
+    }
+
+    fn cycle_repeat(&mut self) {
+        self.settings.repeat = self.settings.repeat.cycle();
+        save_settings(self.settings);
+        self.refresh_transport_labels();
+        self.status(&format!("Repeat: {}.", self.settings.repeat.label()));
+    }
+
     /// SMTC panel button / keyboard media key. Deduped per family
     /// within 350 ms so one press never toggles twice.
     fn media_action(&mut self, action: MediaAction) {
@@ -558,11 +682,9 @@ impl App {
                 unsafe { set_text(self.play_btn, "Play") }
                 self.status("Stopped.");
                 self.smtc_status(PlaybackState::Stopped);
+                self.discord_clear();
             }
-            MediaAction::Next => {
-                let next = self.queue_index + 1;
-                self.play_queue_index(next);
-            }
+            MediaAction::Next => self.play_next_manual(),
             MediaAction::Previous => {
                 let prev = self.queue_index.saturating_sub(1);
                 self.play_queue_index(prev);
@@ -727,6 +849,7 @@ impl App {
             self.status("Queue finished.");
             unsafe { set_text(self.play_btn, "Play") }
             self.smtc_status(PlaybackState::Stopped);
+            self.discord_clear();
             return;
         }
         self.queue_index = index;
@@ -882,11 +1005,15 @@ impl App {
         let Some(player) = &self.player else {
             self.status("Media Foundation player is not available.");
             self.smtc_status(PlaybackState::Stopped);
+            self.discord_clear();
             return;
         };
         if let Err(e) = player.set_source(source) {
-            self.status(&format!("Failed to play stream: {e}"));
-            self.smtc_status(PlaybackState::Stopped);
+            // Synchronous MF failure: same one-shot retry through
+            // the untried path as an async MF error event.
+            log::log(&format!("set_source failed: {e}"));
+            self.source_kind = Some(kind);
+            self.on_player_error();
             return;
         }
         self.apply_volume();
@@ -894,18 +1021,24 @@ impl App {
         self.source_kind = Some(kind);
         self.status(if from_cache { "Playing (cache)." } else { "Playing." });
         self.smtc_status(PlaybackState::Playing);
+        self.discord_presence(true, Some(0.0));
         self.schedule_prefetch();
     }
 
-    fn start_playing_bytes(&mut self, bytes: &[u8], stem: &str, from_cache: bool) {
+    fn start_playing_bytes(&mut self, bytes: &[u8], _stem: &str, from_cache: bool) {
         let Some(player) = &self.player else {
             self.status("Media Foundation player is not available.");
             self.smtc_status(PlaybackState::Stopped);
+            self.discord_clear();
             return;
         };
-        if let Err(e) = player.set_source_bytes(bytes, &format!("{stem}.m4a")) {
-            self.status(&format!("Failed to play stream: {e}"));
-            self.smtc_status(PlaybackState::Stopped);
+        if let Err(e) = player.set_source_bytes(bytes) {
+            // Synchronous MF failure (e.g. E_POINTER from an empty
+            // byte-stream URL) must not end playback: retry once
+            // via yt-dlp, exactly like an async MF error event.
+            log::log(&format!("set_source_bytes failed: {e}"));
+            self.source_kind = Some(crate::route::SourceKind::Local);
+            self.on_player_error();
             return;
         }
         self.apply_volume();
@@ -913,6 +1046,7 @@ impl App {
         self.source_kind = Some(crate::route::SourceKind::Local);
         self.status(if from_cache { "Playing (cache)." } else { "Playing." });
         self.smtc_status(PlaybackState::Playing);
+        self.discord_presence(true, Some(0.0));
         self.schedule_prefetch();
     }
 
@@ -1148,11 +1282,13 @@ impl App {
             unsafe { set_text(self.play_btn, "Pause") }
             self.status("Playing.");
             self.smtc_status(PlaybackState::Playing);
+            self.discord_presence(true, None);
         } else {
             player.pause();
             unsafe { set_text(self.play_btn, "Play") }
             self.status("Pause.");
             self.smtc_status(PlaybackState::Paused);
+            self.discord_presence(false, None);
         }
     }
 
@@ -1210,11 +1346,13 @@ impl App {
                 self.status("Media Foundation error while playing the stream.");
                 unsafe { set_text(self.play_btn, "Play") }
                 self.smtc_status(PlaybackState::Stopped);
+                self.discord_clear();
             }
         }
     }
 
     fn apply_settings(&mut self, settings: Settings) {
+        let discord_changed = settings.discord_rpc != self.settings.discord_rpc;
         if settings.quality != self.settings.quality
             || settings.cache_mode != self.settings.cache_mode
         {
@@ -1225,6 +1363,20 @@ impl App {
         }
         self.settings = settings;
         save_settings(settings);
+        if discord_changed {
+            self.discord.set_enabled(settings.discord_rpc);
+            if settings.discord_rpc
+                && !self.queue.is_empty()
+                && self.source_kind.is_some()
+            {
+                let playing = self
+                    .player
+                    .as_ref()
+                    .map(|p| !p.is_paused())
+                    .unwrap_or(false);
+                self.discord_presence(playing, None);
+            }
+        }
         let dark = theme::resolve(settings.theme);
         if dark != self.dark {
             self.dark = dark;
@@ -1511,6 +1663,8 @@ impl App {
             mv(self.play_btn, 212, ny + 72, 90, 28);
             mv(GetDlgItem(Some(self.hwnd), ID_NEXT).unwrap_or_default(), 310, ny + 72, 60, 28);
             mv(GetDlgItem(Some(self.hwnd), ID_OPEN_BTN).unwrap_or_default(), 378, ny + 72, 110, 28);
+            mv(self.shuffle_btn, 496, ny + 72, 110, 28);
+            mv(self.repeat_btn, 614, ny + 72, 114, 28);
             mv(self.seek, 144, ny + 112, w - 316, 28);
             mv(self.time_label, w - 160, ny + 116, 148, 20);
             mv(self.volume, 144, ny + 148, 140, 28);
@@ -1609,6 +1763,7 @@ unsafe extern "system" fn slider_subclass(
                     );
                     if is_up {
                         p.seek(target);
+                        app.discord_presence(!p.is_paused(), Some(target));
                     }
                 }
             }
@@ -1694,6 +1849,8 @@ unsafe extern "system" fn wndproc(
             let play_btn = make_control(hwnd, w!("BUTTON"), "Play", WINDOW_STYLE(BS_PUSHBUTTON as u32), 212, 470, 90, 28, ID_PLAY);
             make_control(hwnd, w!("BUTTON"), ">>", WINDOW_STYLE(BS_PUSHBUTTON as u32), 310, 470, 60, 28, ID_NEXT);
             make_control(hwnd, w!("BUTTON"), "Open / Play", WINDOW_STYLE(BS_PUSHBUTTON as u32), 378, 470, 110, 28, ID_OPEN_BTN);
+            let shuffle_btn = make_control(hwnd, w!("BUTTON"), if settings.shuffle { "Shuffle: On" } else { "Shuffle: Off" }, WINDOW_STYLE(BS_PUSHBUTTON as u32), 496, 470, 110, 28, ID_SHUFFLE_BTN);
+            let repeat_btn = make_control(hwnd, w!("BUTTON"), &format!("Repeat: {}", settings.repeat.label()), WINDOW_STYLE(BS_PUSHBUTTON as u32), 614, 470, 114, 28, ID_REPEAT_BTN);
             let seek = make_control(hwnd, w!("msctls_trackbar32"), "", WINDOW_STYLE(TBS_HORZ as u32), 144, 510, 440, 28, ID_SEEK);
             let _ = send_msg(seek, TBM_SETRANGE, WPARAM(1), LPARAM((1000 << 16) as isize));
             // Click lands under the cursor (no stock page-step).
@@ -1732,6 +1889,8 @@ unsafe extern "system" fn wndproc(
                 title_label,
                 artist_label,
                 play_btn,
+                shuffle_btn,
+                repeat_btn,
                 seek,
                 time_label,
                 volume,
@@ -1766,6 +1925,7 @@ unsafe extern "system" fn wndproc(
                 source_kind: None,
                 awaiting_stem: None,
                 smtc,
+                discord: DiscordRpc::new(settings.discord_rpc),
                 last_media_action: None,
             };
             app.refresh_account();
@@ -1847,10 +2007,9 @@ unsafe extern "system" fn wndproc(
                         app.status("Logged out. Cookie removed from this laptop.");
                     }
                     ID_PLAY => app.toggle_play(),
-                    ID_NEXT => {
-                        let next = app.queue_index + 1;
-                        app.play_queue_index(next);
-                    }
+                    ID_NEXT => app.play_next_manual(),
+                    ID_SHUFFLE_BTN => app.toggle_shuffle(),
+                    ID_REPEAT_BTN => app.cycle_repeat(),
                     ID_PREV => {
                         let prev = app.queue_index.saturating_sub(1);
                         app.play_queue_index(prev);
@@ -1912,7 +2071,9 @@ unsafe extern "system" fn wndproc(
                         if let Some(p) = &app.player {
                             let dur = p.duration();
                             if dur > 0.0 {
-                                p.seek(dur * v as f64 / 1000.0);
+                                let target = dur * v as f64 / 1000.0;
+                                p.seek(target);
+                                app.discord_presence(!p.is_paused(), Some(target));
                             }
                         }
                     }
@@ -1986,6 +2147,7 @@ unsafe extern "system" fn wndproc(
                             app.status(&message);
                             set_text(app.play_btn, "Play");
                             app.smtc_status(PlaybackState::Stopped);
+                            app.discord_clear();
                         }
                     }
                 }
@@ -2024,14 +2186,9 @@ unsafe extern "system" fn wndproc(
                     return;
                 };
                 let Some(app) = guard.as_mut() else { return };
-                let next = app.queue_index + 1;
-                if next < app.queue.len() {
-                    app.play_queue_index(next);
-                } else {
-                    set_text(app.play_btn, "Play");
-                    app.status("Queue finished.");
-                    app.smtc_status(PlaybackState::Stopped);
-                }
+                // Shuffle/repeat decide; play_queue_index past the
+                // end shows "Queue finished." and clears presence.
+                app.play_next_auto();
             });
             LRESULT(0)
         }
@@ -2164,6 +2321,8 @@ unsafe extern "system" fn wndproc(
             APP.with(|a| {
                 if let Ok(mut guard) = a.try_borrow_mut() {
                     if let Some(app) = guard.as_mut() {
+                        // Clear the Discord presence before exit.
+                        app.discord.shutdown();
                         app.set_art_bitmap(None);
                         for (_, bmp) in app.thumbs.drain() {
                             let _ = DeleteObject(bmp.into());
@@ -2177,6 +2336,51 @@ unsafe extern "system" fn wndproc(
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+/// Space = play/pause, Left/Right = previous/next, without
+/// stealing keys from the search edit (typing), buttons (Space
+/// clicks the focused button), or sliders (arrows adjust them).
+/// Returns true when the key was consumed.
+unsafe fn handle_transport_key(msg: &MSG) -> bool {
+    if msg.message != WM_KEYDOWN {
+        return false;
+    }
+    let key = msg.wParam.0;
+    if key != VK_SPACE.0 as usize && key != VK_LEFT.0 as usize && key != VK_RIGHT.0 as usize {
+        return false;
+    }
+    let focus = GetFocus();
+    let mut consumed = false;
+    APP.with(|a| {
+        let Ok(mut guard) = a.try_borrow_mut() else { return };
+        let Some(app) = guard.as_mut() else { return };
+        if focus == app.search_edit {
+            return;
+        }
+        if key == VK_SPACE.0 as usize {
+            // A focused button keeps its native Space-click.
+            let mut class = [0u16; 32];
+            let n = GetClassNameW(focus, &mut class);
+            if n > 0 && String::from_utf16_lossy(&class[..n as usize]) == "Button" {
+                return;
+            }
+            app.toggle_play();
+            consumed = true;
+        } else {
+            if focus == app.seek || focus == app.volume {
+                return;
+            }
+            if key == VK_RIGHT.0 as usize {
+                app.play_next_manual();
+            } else {
+                let prev = app.queue_index.saturating_sub(1);
+                app.play_queue_index(prev);
+            }
+            consumed = true;
+        }
+    });
+    consumed
 }
 
 pub fn run() {
@@ -2224,8 +2428,10 @@ pub fn run() {
                 log::log("run: message loop");
                 let mut msg = MSG::default();
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
+                    if !handle_transport_key(&msg) {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
                 }
             }
             Err(e) => {

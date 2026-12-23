@@ -5,7 +5,8 @@ use windows::core::{implement, BSTR, Result as WinResult};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::core::Interface;
 use windows::Win32::Media::MediaFoundation::{
-    IMFMediaEngine, IMFMediaEngineClassFactory, IMFMediaEngineEx, IMFMediaEngineNotify,
+    IMFByteStream, IMFMediaEngine, IMFMediaEngineClassFactory, IMFMediaEngineEx,
+    IMFMediaEngineNotify,
     IMFMediaEngineNotify_Impl, MFCreateAttributes, MFCreateMFByteStreamOnStream, MFStartup,
     CLSID_MFMediaEngineClassFactory, MFSTARTUP_FULL, MF_MEDIA_ENGINE_CALLBACK,
     MF_MEDIA_ENGINE_EVENT, MF_MEDIA_ENGINE_EVENT_ENDED, MF_MEDIA_ENGINE_EVENT_ERROR, MF_VERSION,
@@ -46,6 +47,12 @@ impl IMFMediaEngineNotify_Impl for Notify_Impl {
 
 pub struct Player {
     engine: IMFMediaEngine,
+    /// Byte stream backing the current RAM-cache song. Kept alive
+    /// until the next source replaces it: Media Foundation loads
+    /// asynchronously, so the stream must outlive set_source_bytes.
+    held_stream: std::cell::RefCell<
+        Option<(windows::Win32::System::Com::IStream, IMFByteStream)>,
+    >,
 }
 
 impl Player {
@@ -71,7 +78,10 @@ impl Player {
             let engine = factory
                 .CreateInstance(0, &attrs)
                 .map_err(|e| format!("MF CreateInstance: {e}"))?;
-            Ok(Player { engine })
+            Ok(Player {
+                engine,
+                held_stream: std::cell::RefCell::new(None),
+            })
         }
     }
 
@@ -80,14 +90,20 @@ impl Player {
             self.engine
                 .SetSource(&BSTR::from(url))
                 .map_err(|e| format!("SetSource: {e}"))?;
-            self.engine.Load().map_err(|e| format!("Load: {e}"))
+            self.engine.Load().map_err(|e| format!("Load: {e}"))?;
+            // URL source replaced any RAM byte stream.
+            *self.held_stream.borrow_mut() = None;
+            Ok(())
         }
     }
 
     /// Play audio bytes held in RAM (RAM cache mode) without touching
     /// disk: SHCreateMemStream -> IMFByteStream -> SetSourceFromByteStream.
-    /// `hint_name` (e.g. "song.m4a") tells MF the container type.
-    pub fn set_source_bytes(&self, bytes: &[u8], hint_name: &str) -> Result<(), String> {
+    /// The URL argument names the byte stream; its .m4a extension
+    /// selects MF's byte-stream handler while bytes come from the
+    /// stream. An empty URL is a null BSTR and MF rejects it with
+    /// E_POINTER (live 2026-12-23), so keep the dummy .m4a name.
+    pub fn set_source_bytes(&self, bytes: &[u8]) -> Result<(), String> {
         unsafe {
             let stream = SHCreateMemStream(Some(bytes)).ok_or("SHCreateMemStream failed")?;
             let byte_stream = MFCreateMFByteStreamOnStream(&stream)
@@ -96,9 +112,15 @@ impl Player {
                 .engine
                 .cast()
                 .map_err(|e| format!("IMFMediaEngineEx: {e}"))?;
-            ex.SetSourceFromByteStream(&byte_stream, &BSTR::from(hint_name))
+            // Hold the stream BEFORE handing it to MF: loading is
+            // asynchronous and MF may read after we return (the
+            // likely cause of the old 0x80070002 RAM failures).
+            *self.held_stream.borrow_mut() =
+                Some((stream.clone(), byte_stream.clone()));
+            ex.SetSourceFromByteStream(&byte_stream, &BSTR::from(crate::route::BYTE_STREAM_URL))
                 .map_err(|e| format!("SetSourceFromByteStream: {e}"))?;
-            self.engine.Load().map_err(|e| format!("Load: {e}"))
+            self.engine.Load().map_err(|e| format!("Load: {e}"))?;
+            Ok(())
         }
     }
 

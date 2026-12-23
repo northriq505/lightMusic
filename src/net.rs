@@ -244,39 +244,46 @@ fn extract_embedded_ytdlp() -> Result<PathBuf, String> {
     }
 }
 
-/// Resolve one client's direct stream URL (VISIONOS, IOS,
-/// or ANDROID_VR — see player::CLIENTS for the order),
-/// with the visitorData dance: prefer the one InnerTube responses
-/// already gave us; if that fails (or none yet), fetch a fresh one
-/// from the homepage and retry once. No session cookie is sent.
+/// visitorData for the direct player path ONLY, fetched fresh
+/// from the youtube.com homepage like yt-dlp gets it from the
+/// watch page each run. Deliberately separate from VISITOR_DATA
+/// (which comes from authenticated WEB_REMIX search/browse):
+/// live 2026-12-23 the reused WEB_REMIX vd worked for hours,
+/// then googlevideo 403'd every direct client from that home
+/// IP while yt-dlp (fresh vd per run) kept working. Cached
+/// 30 minutes so a playlist does not refetch the homepage per
+/// song; a download 403 forces one fresh-vd retry.
+static PLAYER_VD: std::sync::Mutex<Option<(String, i64)>> = std::sync::Mutex::new(None);
+const PLAYER_VD_TTL_SECS: i64 = 30 * 60;
+
+fn player_vd_fresh(fetched_at: i64, now: i64) -> bool {
+    now - fetched_at < PLAYER_VD_TTL_SECS
+}
+
+fn player_visitor_data(force_fresh: bool) -> Result<String, String> {
+    if !force_fresh {
+        if let Ok(g) = PLAYER_VD.lock() {
+            if let Some((vd, at)) = &*g {
+                if player_vd_fresh(*at, epoch_secs()) {
+                    return Ok(vd.clone());
+                }
+            }
+        }
+    }
+    let vd = fetch_visitor_data()?;
+    if let Ok(mut g) = PLAYER_VD.lock() {
+        *g = Some((vd.clone(), epoch_secs()));
+    }
+    Ok(vd)
+}
+
 fn resolve_direct_client(
     client: &'static crate::player::PlayerClient,
     video_id: &str,
     quality: crate::quality::Quality,
+    visitor_data: &str,
 ) -> Result<crate::player::DirectStream, String> {
-    let mut tried: Vec<String> = Vec::new();
-    if let Some(vd) = visitor_data() {
-        tried.push(vd);
-    }
-    let mut last_err = String::from("direct resolve not attempted");
-    for round in 0..2 {
-        if round == 1 || tried.is_empty() {
-            match fetch_visitor_data() {
-                Ok(vd) if !tried.contains(&vd) => tried.push(vd),
-                Ok(_) => break,
-                Err(e) => {
-                    last_err = e;
-                    break;
-                }
-            }
-        }
-        let vd = tried.last().unwrap().clone();
-        match player_request(client, video_id, &vd, quality) {
-            Ok(stream) => return Ok(stream),
-            Err(e) => last_err = e,
-        }
-    }
-    Err(last_err)
+    player_request(client, video_id, visitor_data, quality)
 }
 
 fn player_request(
@@ -294,13 +301,11 @@ fn player_request(
         .set("X-YouTube-Client-Version", client.version)
         .set("X-Goog-Visitor-Id", visitor_data)
         .set("Origin", "https://www.youtube.com")
-        .set("Referer", "https://www.youtube.com/")
         .send_json(body)
         .map_err(|e| format!("{} player: {}", client.name, ureq_label(&e)))?;
     let v = resp
         .into_json::<Value>()
         .map_err(|e| format!("{} player: response is not JSON ({})", client.name, sanitize(&e.to_string())))?;
-    remember_visitor_data(&v);
     crate::player::parse_player_response(&v, quality, client)
         .map_err(|e| format!("{} {e}", client.name))
 }
@@ -318,9 +323,6 @@ fn fetch_visitor_data() -> Result<String, String> {
         .map_err(|e| format!("visitorData read: {}", sanitize(&e.to_string())))?;
     let vd = crate::player::extract_visitor_data_from_html(&html)
         .ok_or("visitorData not found on homepage")?;
-    if let Ok(mut g) = VISITOR_DATA.lock() {
-        *g = Some(vd.clone());
-    }
     Ok(vd)
 }
 
@@ -500,6 +502,7 @@ pub fn resolve_stream_ytdlp(
 enum RangeMode {
     Header,
     Param,
+    Full,
 }
 
 /// Download `url` in 1 MiB range chunks with the given
@@ -527,6 +530,7 @@ fn download_chunks(
                 req_url = crate::player::range_param_url(url, offset, end);
                 agent().get(&req_url)
             }
+            RangeMode::Full => agent().get(url),
         };
         req = req.set("User-Agent", user_agent);
         let resp = match req.call() {
@@ -564,7 +568,8 @@ fn download_chunks(
         // request is the whole file in one response: take it all.
         let full_body = status == 200
             && offset == 0
-            && content_length.map(|l| l > CHUNK).unwrap_or(mode == RangeMode::Header);
+            && (mode == RangeMode::Full
+                || content_length.map(|l| l > CHUNK).unwrap_or(mode == RangeMode::Header));
         let take = if full_body {
             max_bytes + 1
         } else {
@@ -667,40 +672,107 @@ fn download_direct_inner(
     sink: &mut Sink,
 ) -> Result<(u64, String), String> {
     let mut last_err = String::from("direct download not attempted");
-    for client in crate::player::CLIENTS {
-        let stream = match resolve_direct_client(client, video_id, quality) {
-            Ok(s) => s,
+    // Round 0 uses the cached player vd; if the first client
+    // (VISIONOS) is 403'd on download, round 1 retries it once
+    // with a brand-new vd before moving to IOS/ANDROID_VR —
+    // a stale/"dirty" vd is the prime suspect when yt-dlp
+    // (fresh vd every run) works from the same IP.
+    for vd_round in 0..2 {
+        let vd = match player_visitor_data(vd_round == 1) {
+            Ok(vd) => vd,
             Err(e) => {
-                log(&format!("direct attempt {stem} client={} resolve -> {}", client.name, sanitize(&e)));
                 last_err = e;
-                continue;
+                break;
             }
         };
-        for variant in crate::player::DOWNLOAD_VARIANTS {
-            sink.reset()?;
-            let mode = match variant {
-                crate::player::DownloadVariant::ClientUaRangeHeader => RangeMode::Header,
-                crate::player::DownloadVariant::ClientUaRangeParam => RangeMode::Param,
-            };
-            match download_chunks(&stream.url, client.user_agent, mode, max_bytes, sink) {
-                Ok(bytes) => {
-                    log(&format!(
-                        "direct attempt {stem} client={} itag={} variant={} -> ok {bytes} bytes",
-                        client.name,
-                        stream.itag,
-                        variant.label()
-                    ));
-                    return Ok((bytes, crate::cache::ext_from_stream_url(&stream.url).to_string()));
-                }
+        for (idx, client) in crate::player::CLIENTS.iter().enumerate() {
+            if vd_round == 1 && idx > 0 {
+                break; // fresh-vd retry is VISIONOS only
+            }
+            let stream = match resolve_direct_client(client, video_id, quality, &vd) {
+                Ok(s) => s,
                 Err(e) => {
-                    log(&format!(
-                        "direct attempt {stem} client={} itag={} variant={} -> {}",
-                        client.name,
-                        stream.itag,
-                        variant.label(),
-                        sanitize(&e)
-                    ));
+                    log(&format!("direct attempt {stem} client={} resolve -> {}", client.name, sanitize(&e)));
                     last_err = e;
+                    continue;
+                }
+            };
+            let mut client_403 = false;
+            for variant in crate::player::DOWNLOAD_VARIANTS {
+                sink.reset()?;
+                let mode = match variant {
+                    crate::player::DownloadVariant::ClientUaRangeHeader => RangeMode::Header,
+                    crate::player::DownloadVariant::ClientUaRangeParam => RangeMode::Param,
+                    crate::player::DownloadVariant::ClientUaFullGet => RangeMode::Full,
+                };
+                match download_chunks(&stream.url, client.user_agent, mode, max_bytes, sink) {
+                    Ok(bytes) => {
+                        log(&format!(
+                            "direct attempt {stem} client={} itag={} variant={} -> ok {bytes} bytes",
+                            client.name,
+                            stream.itag,
+                            variant.label()
+                        ));
+                        return Ok((bytes, crate::cache::ext_from_stream_url(&stream.url).to_string()));
+                    }
+                    Err(e) => {
+                        if e.contains("403") {
+                            client_403 = true;
+                        }
+                        log(&format!(
+                            "direct attempt {stem} client={} itag={} variant={} -> {}",
+                            client.name,
+                            stream.itag,
+                            variant.label(),
+                            sanitize(&e)
+                        ));
+                        last_err = e;
+                    }
+                }
+            }
+            if vd_round == 0 && idx == 0 && client_403 {
+                log(&format!("direct attempt {stem} client={} 403 -> retry once with fresh visitorData", client.name));
+                break; // go to vd_round 1 (VISIONOS, fresh vd), then IOS/VR never tried with old vd... see below
+            }
+        }
+        if vd_round == 0 && !last_err.contains("403") {
+            break;
+        }
+        if vd_round == 1 {
+            // Fresh-vd VISIONOS also failed: fall through to the
+            // remaining clients with the fresh vd.
+            for client in &crate::player::CLIENTS[1..] {
+                let stream = match resolve_direct_client(client, video_id, quality, &vd) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        log(&format!("direct attempt {stem} client={} resolve -> {}", client.name, sanitize(&e)));
+                        last_err = e;
+                        continue;
+                    }
+                };
+                for variant in crate::player::DOWNLOAD_VARIANTS {
+                    sink.reset()?;
+                    let mode = match variant {
+                        crate::player::DownloadVariant::ClientUaRangeHeader => RangeMode::Header,
+                        crate::player::DownloadVariant::ClientUaRangeParam => RangeMode::Param,
+                        crate::player::DownloadVariant::ClientUaFullGet => RangeMode::Full,
+                    };
+                    match download_chunks(&stream.url, client.user_agent, mode, max_bytes, sink) {
+                        Ok(bytes) => {
+                            log(&format!(
+                                "direct attempt {stem} client={} itag={} variant={} -> ok {bytes} bytes",
+                                client.name, stream.itag, variant.label()
+                            ));
+                            return Ok((bytes, crate::cache::ext_from_stream_url(&stream.url).to_string()));
+                        }
+                        Err(e) => {
+                            log(&format!(
+                                "direct attempt {stem} client={} itag={} variant={} -> {}",
+                                client.name, stream.itag, variant.label(), sanitize(&e)
+                            ));
+                            last_err = e;
+                        }
+                    }
                 }
             }
         }
@@ -811,6 +883,13 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("superseded"), "{err}");
         drop(held);
+    }
+
+    #[test]
+    fn player_vd_ttl() {
+        assert!(player_vd_fresh(1000, 1000));
+        assert!(player_vd_fresh(1000, 1000 + PLAYER_VD_TTL_SECS - 1));
+        assert!(!player_vd_fresh(1000, 1000 + PLAYER_VD_TTL_SECS));
     }
 
     #[test]

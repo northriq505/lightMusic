@@ -36,23 +36,34 @@ Everything lives behind the **Settings** button:
 
 - **Quality** (Low / Medium / High): stream quality, applies to the
   next song loaded.
-- **Cache** (Storage / RAM): where played songs are cached,
-  SimpMusic style. A cached song plays instantly with no stream
-  fetching (status shows "Playing (cache)."). Storage keeps cache
-  files in `%APPDATA%\lightMusic\cache\` across restarts; RAM keeps
-  them in memory only, gone when the app closes. Switching modes
-  does not delete the storage cache.
+- **Cache**: played songs are cached on storage, SimpMusic
+  style, in `%APPDATA%\lightMusic\cache\` across restarts. A cached
+  song plays instantly with no stream fetching (status shows
+  "Playing (cache).").
 - **Cache limit** (500 MB / 1 GB / 2 GB / 5 GB): when the cache is
   full, the least recently played songs are removed first. The song
   currently playing is never removed.
 - **Theme** (Light / Dark / Device): Device follows the Windows
   app theme and switches live when Windows does. Applies
   immediately, no restart.
+- **Discord Rich Presence** (on by default): when the Discord
+  desktop app is running on the same PC, your profile shows
+  "Listening to lightMusic" with the song title, artist, album
+  cover, and progress. It clears on stop/quit and reconnects by
+  itself if Discord starts later. Untick to turn it off.
 - **Clear cache**: empties the active cache (a song currently
   playing from cache is kept until it ends).
 
 Settings are saved immediately to
 `%APPDATA%\lightMusic\config.txt`.
+
+Next to the transport buttons are **Shuffle: On/Off** and
+**Repeat: Off/All/One** (also saved in config.txt). Shuffle picks
+a random next song, never the same song twice in a row; Repeat
+All wraps the queue, Repeat One replays the current song (the
+Next button still moves on). Keyboard: Space = play/pause,
+Left/Right = previous/next (not while typing in Search).
+Double-click a song to play it.
 
 Songs are fetched directly from YouTube's InnerTube player
 endpoint (one HTTPS request, no helper process): the song is

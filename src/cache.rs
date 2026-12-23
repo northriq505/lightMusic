@@ -11,6 +11,7 @@
 //!   currently playing is never evicted.
 
 use crate::quality::Quality;
+use crate::queue::RepeatMode;
 use crate::theme::Theme;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -110,22 +111,45 @@ impl CacheLimit {
 }
 
 /// All persisted settings, one plain-text config.txt.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub quality: Quality,
     pub cache_mode: CacheMode,
     pub cache_limit: CacheLimit,
     pub theme: Theme,
+    /// Discord Rich Presence ("Listening to lightMusic"); on by
+    /// default, easy to switch off in Settings.
+    pub discord_rpc: bool,
+    /// Shuffle queue advance (transport toggle, not Settings).
+    pub shuffle: bool,
+    /// Repeat Off/All/One (transport toggle, not Settings).
+    pub repeat: RepeatMode,
+}
+
+impl Default for Settings {
+    fn default() -> Settings {
+        Settings {
+            quality: Quality::default(),
+            cache_mode: CacheMode::default(),
+            cache_limit: CacheLimit::default(),
+            theme: Theme::default(),
+            discord_rpc: true,
+            shuffle: false,
+            repeat: RepeatMode::Off,
+        }
+    }
 }
 
 impl Settings {
     pub fn to_config(&self) -> String {
         format!(
-            "quality={}\ncache_mode={}\ncache_limit_mb={}\ntheme={}\n",
+            "quality={}\ncache_mode=storage\ncache_limit_mb={}\ntheme={}\ndiscord_rpc={}\nshuffle={}\nrepeat={}\n",
             self.quality.as_str(),
-            self.cache_mode.as_str(),
             self.cache_limit.mb(),
-            self.theme.as_str()
+            self.theme.as_str(),
+            if self.discord_rpc { "on" } else { "off" },
+            if self.shuffle { "on" } else { "off" },
+            self.repeat.as_str()
         )
     }
 
@@ -137,10 +161,11 @@ impl Settings {
                 if let Some(q) = Quality::from_str(v) {
                     s.quality = q;
                 }
-            } else if let Some(v) = line.strip_prefix("cache_mode=") {
-                if let Some(m) = CacheMode::from_str(v) {
-                    s.cache_mode = m;
-                }
+            } else if line.starts_with("cache_mode=") {
+                // The Storage/RAM choice was removed (2026-12-23):
+                // the cache is always Storage now. An old
+                // cache_mode=ram line migrates silently.
+                s.cache_mode = CacheMode::Storage;
             } else if let Some(v) = line.strip_prefix("cache_limit_mb=") {
                 if let Some(l) = v.trim().parse::<u64>().ok().and_then(CacheLimit::from_mb) {
                     s.cache_limit = l;
@@ -148,6 +173,22 @@ impl Settings {
             } else if let Some(v) = line.strip_prefix("theme=") {
                 if let Some(t) = Theme::from_str(v) {
                     s.theme = t;
+                }
+            } else if let Some(v) = line.strip_prefix("shuffle=") {
+                match v.trim().to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" => s.shuffle = true,
+                    "off" | "false" | "0" => s.shuffle = false,
+                    _ => {}
+                }
+            } else if let Some(v) = line.strip_prefix("repeat=") {
+                if let Some(r) = RepeatMode::from_str(v) {
+                    s.repeat = r;
+                }
+            } else if let Some(v) = line.strip_prefix("discord_rpc=") {
+                match v.trim().to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" => s.discord_rpc = true,
+                    "off" | "false" | "0" => s.discord_rpc = false,
+                    _ => {}
                 }
             }
         }
@@ -512,7 +553,7 @@ mod tests {
 
     #[test]
     fn settings_config_roundtrip_and_defaults() {
-        for mode in [CacheMode::Storage, CacheMode::Ram] {
+        for mode in [CacheMode::Storage] {
             for limit in [
                 CacheLimit::Mb500,
                 CacheLimit::Gb1,
@@ -524,6 +565,9 @@ mod tests {
                     cache_mode: mode,
                     cache_limit: limit,
                     theme: Theme::Dark,
+                    discord_rpc: false,
+                    shuffle: true,
+                    repeat: RepeatMode::All,
                 };
                 assert_eq!(Settings::from_config(&s.to_config()), s);
             }
@@ -535,10 +579,11 @@ mod tests {
         assert_eq!(s.cache_limit, CacheLimit::Gb1);
         assert_eq!(s.theme, Theme::Device);
         assert_eq!(Settings::from_config(""), Settings::default());
-        assert_eq!(
-            Settings::from_config("cache_mode=ram\ncache_limit_mb=500\n").cache_limit,
-            CacheLimit::Mb500
-        );
+        // Old cache_mode=ram migrates to Storage, limit kept.
+        let migrated = Settings::from_config("cache_mode=ram\ncache_limit_mb=500\n");
+        assert_eq!(migrated.cache_mode, CacheMode::Storage);
+        assert_eq!(migrated.cache_limit, CacheLimit::Mb500);
+        assert!(migrated.to_config().contains("cache_mode=storage"));
         assert_eq!(
             Settings::from_config("theme=dark\n").theme,
             Theme::Dark
@@ -547,6 +592,18 @@ mod tests {
             Settings::from_config("theme=aneh\n").theme,
             Theme::Device
         );
+        // Discord Rich Presence: on by default, explicit off wins.
+        assert!(Settings::default().discord_rpc);
+        assert!(Settings::from_config("quality=low\n").discord_rpc);
+        assert!(!Settings::from_config("discord_rpc=off\n").discord_rpc);
+        assert!(Settings::from_config("discord_rpc=on\n").discord_rpc);
+        // Shuffle/repeat: off by default, persisted when set.
+        assert!(!Settings::default().shuffle);
+        assert_eq!(Settings::default().repeat, RepeatMode::Off);
+        let s = Settings::from_config("shuffle=on\nrepeat=one\n");
+        assert!(s.shuffle);
+        assert_eq!(s.repeat, RepeatMode::One);
+        assert_eq!(Settings::from_config(&s.to_config()), s);
     }
 
     #[test]

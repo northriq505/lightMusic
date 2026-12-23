@@ -68,9 +68,9 @@ pub const CLIENTS: &[PlayerClient] = &[
     PlayerClient {
         name: "IOS",
         client_id: "5",
-        version: "20.10.4",
+        version: "21.26.4",
         api_key: "AIzaSyB-63vPrdThhKuerbB2N_l7Kwwcxj6yUAc",
-        user_agent: "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X)",
+        user_agent: "com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
     },
     PlayerClient {
         name: "ANDROID_VR",
@@ -108,6 +108,13 @@ pub enum DownloadVariant {
     /// Client User-Agent + `&range=start-end` query parameter
     /// (mobile-client googlevideo URLs often require this form).
     ClientUaRangeParam,
+    /// Client User-Agent + one plain full GET, no Range at all
+    /// (what yt-dlp's downloader effectively does). Last resort
+    /// per client: googlevideo may throttle it, but a throttled
+    /// download still beats a 403 when range requests are being
+    /// rejected selectively (live 2026-12-23: every range variant
+    /// 403 from a home IP while yt-dlp's URL streamed fine).
+    ClientUaFullGet,
 }
 
 impl DownloadVariant {
@@ -115,6 +122,7 @@ impl DownloadVariant {
         match self {
             DownloadVariant::ClientUaRangeHeader => "client-ua+range-header",
             DownloadVariant::ClientUaRangeParam => "client-ua+range-param",
+            DownloadVariant::ClientUaFullGet => "client-ua+full-get",
         }
     }
 }
@@ -122,6 +130,7 @@ impl DownloadVariant {
 pub const DOWNLOAD_VARIANTS: &[DownloadVariant] = &[
     DownloadVariant::ClientUaRangeHeader,
     DownloadVariant::ClientUaRangeParam,
+    DownloadVariant::ClientUaFullGet,
 ];
 
 /// Append a range query parameter to a googlevideo URL.
@@ -138,13 +147,22 @@ pub fn player_url(client: &PlayerClient) -> String {
 }
 
 pub fn player_body(client: &PlayerClient, video_id: &str, visitor_data: &str) -> Value {
+    // Exactly yt-dlp's _extract_context: client fields + hl +
+    // timeZone/utcOffsetMinutes. visitorData is NOT in the
+    // context (yt-dlp sends it only as X-Goog-Visitor-Id header)
+    // and there is no "gl". Live 2026-12-23: our old body
+    // (visitorData+gl in context, vd reused from authenticated
+    // WEB_REMIX search/browse) started getting googlevideo 403
+    // on every client from a home IP while yt-dlp, same IP and
+    // client, kept working.
+    let _ = visitor_data;
     let mut c = json!({
         "clientName": client.name,
         "clientVersion": client.version,
         "userAgent": client.user_agent,
         "hl": "en",
-        "gl": "US",
-        "visitorData": visitor_data,
+        "timeZone": "UTC",
+        "utcOffsetMinutes": 0,
     });
     match client.name {
         // Context fields exactly as yt-dlp's visionos client
@@ -163,7 +181,10 @@ pub fn player_body(client: &PlayerClient, video_id: &str, visitor_data: &str) ->
             c["osVersion"] = json!("12L");
         }
         "IOS" => {
+            c["deviceMake"] = json!("Apple");
             c["deviceModel"] = json!("iPhone16,2");
+            c["osName"] = json!("iPhone");
+            c["osVersion"] = json!("18.3.2.22D82");
         }
         _ => {}
     }
@@ -347,7 +368,8 @@ mod tests {
             DOWNLOAD_VARIANTS,
             &[
                 DownloadVariant::ClientUaRangeHeader,
-                DownloadVariant::ClientUaRangeParam
+                DownloadVariant::ClientUaRangeParam,
+                DownloadVariant::ClientUaFullGet
             ]
         );
         assert_eq!(
@@ -387,7 +409,10 @@ mod tests {
         assert_eq!(c["osName"], "visionOS");
         assert_eq!(c["osVersion"], "26.5.23O471");
         assert!(c["userAgent"].as_str().unwrap().contains("Safari/605.1.15"));
-        assert_eq!(c["visitorData"], "VD123");
+        assert!(c.get("visitorData").is_none(), "vd is header-only, like yt-dlp");
+        assert!(c.get("gl").is_none());
+        assert_eq!(c["timeZone"], "UTC");
+        assert_eq!(c["utcOffsetMinutes"], 0);
         assert_eq!(body["contentCheckOk"], true);
         assert_eq!(body["racyCheckOk"], true);
     }
@@ -397,7 +422,7 @@ mod tests {
         let body = player_body(&CLIENTS[2], "dQw4w9WgXcQ", "VD123");
         assert_eq!(body["videoId"], "dQw4w9WgXcQ");
         assert_eq!(body["context"]["client"]["clientName"], "ANDROID_VR");
-        assert_eq!(body["context"]["client"]["visitorData"], "VD123");
+        assert!(body["context"]["client"].get("visitorData").is_none());
         assert_eq!(body["contentCheckOk"], true);
     }
 }

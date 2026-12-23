@@ -1,4 +1,5 @@
 pub mod art;
+pub mod discord;
 pub mod dpapi;
 pub mod ips;
 pub mod log;
