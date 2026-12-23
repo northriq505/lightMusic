@@ -5,7 +5,7 @@ A very lightweight Windows music app (Rust + native Win32, about 9-15 MB RAM whi
 Features:
 - Search and play, with album art on every song and playlist row.
 - QR Login with SimpMusic on your phone (same WiFi) to play your account playlists, in exact playlist order with no recommendation songs mixed in.
-- Songs play instantly without yt-dlp (direct stream), so CPU stays at 1-10% when changing songs. yt-dlp remains embedded only as a CPU-capped fallback.
+- Songs play instantly without yt-dlp (direct stream), keeping CPU use low when changing songs. yt-dlp remains embedded only as a CPU-capped fallback.
 - Song cache in Storage with a settable size limit and a Clear cache button; replaying a cached song is instant. Next song is prefetched in the background.
 - Quality setting: Low / Medium / High.
 - Theme: Light / Dark / Device (Device follows Windows), plus the app icon.
